@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>KernelScope — GPU Roofline & Tensor-Core Tile Profiler</title>
+  <style>
+    :root { --bg:#050811; --panel:#0b1222; --border:#1e293b; --cyan:#00f0ff; --green:#10b981; --text:#f8fafc; --muted:#94a3b8; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; justify-content:center; padding:20px; }
+    .shell { width:min(1100px,100%); background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:18px; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
+    h1 { margin:0; font-size:1.25rem; }
+    .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    select, input { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:0.83rem; }
+    canvas { width:100%; height:440px; display:block; background:#04070f; border-radius:12px; border:1px solid #162033; }
+    .hud { margin-top:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; font-family:ui-monospace,monospace; font-size:0.82rem; color:var(--muted); }
+    .hi { color:var(--green); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <h1>KernelScope <span style="color:var(--cyan);font-weight:400;">• GPU Roofline &amp; Tile Profiler</span></h1>
+      <div class="controls">
+        <select id="gpuSel">
+          <option value="H100">H100 SXM (989 TF / 3.35 TB/s)</option>
+          <option value="B200">B200 (2250 TF / 8.0 TB/s)</option>
+          <option value="A100">A100 SXM (312 TF / 2.04 TB/s)</option>
+          <option value="4090">RTX 4090 (330 TF / 1.01 TB/s)</option>
+        </select>
+        <select id="precSel"><option value="fp16">FP16 / BF16</option><option value="fp8">FP8 TensorCore</option></select>
+        <label>BM <input id="bm" type="range" min="32" max="256" step="32" value="128" /><span id="bmV">128</span></label>
+        <label>BN <input id="bn" type="range" min="32" max="256" step="32" value="128" /><span id="bnV">128</span></label>
+        <label>BK <input id="bk" type="range" min="16" max="128" step="16" value="32" /><span id="bkV">32</span></label>
+      </div>
+    </header>
+    <canvas id="cv"></canvas>
+    <div class="hud">
+      <span id="status" class="hi">Ready</span>
+      <span id="smem">Shared Mem: --</span>
+    </div>
+  </div>
+<script>
+const GPUS = {
+  H100: { name:"H100 SXM", fp16:989, fp8:1979, bw:3.35, smem:228 },
+  B200: { name:"B200", fp16:2250, fp8:4500, bw:8.0, smem:228 },
+  A100: { name:"A100 SXM", fp16:312, fp8:624, bw:2.04, smem:164 },
+  "4090": { name:"RTX 4090", fp16:330, fp8:660, bw:1.01, smem:100 }
+};
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const gpuSel = document.getElementById("gpuSel"), precSel = document.getElementById("precSel");
+const bmEl = document.getElementById("bm"), bnEl = document.getElementById("bn"), bkEl = document.getElementById("bk");
+const bmV = document.getElementById("bmV"), bnV = document.getElementById("bnV"), bkV = document.getElementById("bkV");
+const statusEl = document.getElementById("status"), smemEl = document.getElementById("smem");
+let t = 0;
+
+function resize() { const r = cv.getBoundingClientRect(); cv.width = r.width * devicePixelRatio; cv.height = r.height * devicePixelRatio; ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0); }
+window.addEventListener("resize", resize); resize();
+
+function draw() {
+  t += 0.03;
+  const g = GPUS[gpuSel.value], prec = precSel.value, peak = prec === "fp8" ? g.fp8 : g.fp16;
+  const bm = +bmEl.value, bn = +bnEl.value, bk = +bkEl.value;
+  bmV.textContent = bm; bnV.textContent = bn; bkV.textContent = bk;
+  const elemBytes = prec === "fp8" ? 1 : 2;
+  const M = 4096, N = 4096, K = 4096;
+  const gm = Math.ceil(M / bm), gn = Math.ceil(N / bn);
+  const bytesHbm = gm * gn * (bm * K + bn * K + bm * bn) * elemBytes;
+  const ai = (2 * M * N * K) / bytesHbm;
+  const smemKb = (3 * (bm * bk + bn * bk) * elemBytes) / 1024;
+  let att = Math.min(peak, ai * g.bw);
+  if (smemKb > g.smem) att *= 0.65;
+  const ridge = peak / g.bw;
+
+  statusEl.textContent = `AI: ${ai.toFixed(1)} FLOP/B • Attainable: ${att.toFixed(1)} TFLOPS (${ai * g.bw >= peak ? "Compute-Bound" : "Memory-Bound"})`;
+  smemEl.textContent = `3-Stage SMEM: ${smemKb.toFixed(1)} / ${g.smem} KB ${smemKb > g.smem ? "(OVERFLOW PENALTY)" : "(OK)"}`;
+
+  const w = cv.clientWidth, h = cv.clientHeight, padL = 70, padR = 40, padT = 40, padB = 50, pw = w - padL - padR, ph = h - padT - padB;
+  ctx.clearRect(0,0,w,h);
+  const xPos = (v) => padL + (Math.log2(Math.max(1, Math.min(1024, v))) / 10) * pw;
+  const yPos = (v) => padT + ph - ((Math.log10(Math.max(4, Math.min(peak * 1.3, v))) - Math.log10(4)) / (Math.log10(peak * 1.3) - Math.log10(4))) * ph;
+
+  ctx.strokeStyle = "#1e293b"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(padL, padT); ctx.lineTo(padL, padT + ph); ctx.lineTo(padL + pw, padT + ph); ctx.stroke();
+
+  const rx = xPos(ridge), ry = yPos(peak);
+  ctx.strokeStyle = "#475569"; ctx.setLineDash([5,5]);
+  ctx.beginPath(); ctx.moveTo(rx, padT); ctx.lineTo(rx, padT + ph); ctx.stroke(); ctx.setLineDash([]);
+
+  const grad = ctx.createLinearGradient(padL, 0, padL + pw, 0);
+  grad.addColorStop(0, "#00f0ff"); grad.addColorStop(1, "#10b981");
+  ctx.strokeStyle = grad; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(xPos(1), yPos(1 * g.bw)); ctx.lineTo(rx, ry); ctx.lineTo(xPos(1024), ry); ctx.stroke();
+
+  const kx = xPos(ai), ky = yPos(att);
+  ctx.beginPath(); ctx.arc(kx, ky, 10 + Math.sin(t * 2) * 3, 0, Math.PI * 2);
+  ctx.fillStyle = smemKb > g.smem ? "rgba(245,158,11,0.22)" : "rgba(16,185,129,0.22)"; ctx.fill();
+  ctx.beginPath(); ctx.arc(kx, ky, 6, 0, Math.PI * 2);
+  ctx.fillStyle = smemKb > g.smem ? "#f59e0b" : "#10b981"; ctx.fill();
+  ctx.fillStyle = "#f8fafc"; ctx.font = "12px ui-monospace, monospace";
+  ctx.fillText(`Tile ${bm}x${bn}x${bk} (${att.toFixed(0)} TF)`, Math.min(w - 190, kx + 14), ky - 10);
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
